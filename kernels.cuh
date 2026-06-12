@@ -71,8 +71,11 @@ __global__ void relu_backward(
 //
 // Softmax(x_i) = exp(x_i - max(x)) / sum_j(exp(x_j - max(x)))
 //
-// Subtracting max(x) prevents overflow. Each CUDA block handles one sample.
-// Idea for the stability trick borrowed from llm.c's fused_classifier.cuh.
+// One thread per sample: each thread computes the full softmax for its row.
+// This is efficient for small C (e.g. C=10 classes) and avoids the broken
+// atomicMax((int*)&f) trick, which only works for non-negative floats.
+//
+// Launch config: <<<CEIL_DIV(B, BLOCK_SIZE), BLOCK_SIZE>>>
 // ============================================================================
 __global__ void softmax_forward(
     float*       probs,   // output probabilities [B x C]

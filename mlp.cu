@@ -91,52 +91,45 @@ __global__ void relu_backward(
 //
 // Softmax(x_i) = exp(x_i - max(x)) / sum_j(exp(x_j - max(x)))
 //
-// Subtracting max(x) before exp() prevents overflow (exp(1000) = inf).
-// Each CUDA block handles one sample (one row of the logits matrix).
-// Stability trick borrowed from llm.c's fused_classifier.cuh.
+// ONE THREAD PER SAMPLE.  Because C=10 is tiny, one thread scanning all
+// 10 logits sequentially is the simplest and most correct approach.
+//
+// The previous version used:
+//   atomicMax((int*)&shared_max, __float_as_int(max_val))
+// That trick is BROKEN for negative floats: reinterpreting a negative float
+// as int inverts the comparison order (the sign bit flips meaning), so the
+// "max" would actually be the most-negative value, making exp() overflow
+// and producing NaN loss.
+//
+// Launch config: <<<CEIL_DIV(B, BLOCK_SIZE), BLOCK_SIZE>>>
 // ----------------------------------------------------------------------------
 __global__ void softmax_forward(
     float*       probs,
     const float* logits,
     int B, int C
 ) {
-    int sample = blockIdx.x;
+    int sample = blockIdx.x * blockDim.x + threadIdx.x;
     if (sample >= B) return;
 
-    const float* logit_row = logits + sample * C;
-    float*       prob_row  = probs  + sample * C;
+    const float* row = logits + sample * C;
+    float*       out = probs  + sample * C;
 
-    // Step 1: Find maximum logit (for numerical stability)
-    float max_val = -1e30f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        if (logit_row[i] > max_val) max_val = logit_row[i];
+    // Step 1: find max for numerical stability (plain loop, no atomics needed)
+    float max_val = row[0];
+    for (int i = 1; i < C; i++)
+        if (row[i] > max_val) max_val = row[i];
+
+    // Step 2: exp(logit - max) and accumulate sum
+    float sum = 0.0f;
+    for (int i = 0; i < C; i++) {
+        out[i] = expf(row[i] - max_val);
+        sum += out[i];
     }
-    __shared__ float shared_max;
-    if (threadIdx.x == 0) shared_max = -1e30f;
-    __syncthreads();
-    atomicMax((int*)&shared_max, __float_as_int(max_val));
-    __syncthreads();
-    max_val = shared_max;
 
-    // Step 2: Compute exp(logit - max) and sum
-    __shared__ float shared_sum;
-    if (threadIdx.x == 0) shared_sum = 0.0f;
-    __syncthreads();
-
-    float local_sum = 0.0f;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        float e = expf(logit_row[i] - max_val);
-        prob_row[i] = e;
-        local_sum += e;
-    }
-    atomicAdd(&shared_sum, local_sum);
-    __syncthreads();
-
-    // Step 3: Normalize
-    float inv_sum = 1.0f / shared_sum;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) {
-        prob_row[i] *= inv_sum;
-    }
+    // Step 3: normalize
+    float inv_sum = 1.0f / sum;
+    for (int i = 0; i < C; i++)
+        out[i] *= inv_sum;
 }
 
 // ----------------------------------------------------------------------------
@@ -472,7 +465,8 @@ float mlp_forward(MLP* net, const float* h_images, const int* h_labels) {
         net->d_logits, B, HIDDEN3_SIZE, OUTPUT_SIZE);
 
     // Softmax + Cross-Entropy
-    softmax_forward<<<B, BLOCK_SIZE>>>(net->d_probs, net->d_logits, B, OUTPUT_SIZE);
+    // One thread per sample (see softmax_forward kernel comment for why)
+    softmax_forward<<<CEIL_DIV(B, BLOCK_SIZE), BLOCK_SIZE>>>(net->d_probs, net->d_logits, B, OUTPUT_SIZE);
     cudaCheck(cudaMemset(net->d_losses, 0, B * sizeof(float)));
     cross_entropy_loss_and_grad<<<B, BLOCK_SIZE>>>(
         net->d_probs, net->d_labels,
@@ -603,7 +597,7 @@ int mlp_evaluate(MLP* net, const float* h_images, const int* h_labels) {
     matmul_forward<<<make_grid2d(B, OUTPUT_SIZE), k_block2d>>>(
         net->d_h3, net->d_W4, net->d_b4,
         net->d_logits, B, HIDDEN3_SIZE, OUTPUT_SIZE);
-    softmax_forward<<<B, BLOCK_SIZE>>>(net->d_probs, net->d_logits, B, OUTPUT_SIZE);
+    softmax_forward<<<CEIL_DIV(B, BLOCK_SIZE), BLOCK_SIZE>>>(net->d_probs, net->d_logits, B, OUTPUT_SIZE);
 
     // Argmax on CPU
     float* h_probs = (float*)malloc(B * OUTPUT_SIZE * sizeof(float));
